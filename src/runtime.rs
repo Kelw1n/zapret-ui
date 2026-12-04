@@ -201,6 +201,7 @@ fn carry_settings(previous: &Path, next: &Path) -> Result<(), String> {
         "lists/list-general-user.txt",
         "lists/list-exclude-user.txt",
         "utils/game_filter.enabled",
+        "utils/youtube_ws.enabled",
     ] {
         let old = previous.join(path);
         let destination = next.join(path);

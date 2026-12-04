@@ -59,6 +59,7 @@ const PROXY_TOGGLE: u16 = 105;
 const PROXY_COPY: u16 = 106;
 const PORT_EDIT: u16 = 107;
 const TIMER: usize = 1;
+const TRAY_RETRY: usize = 2;
 const TRAY: u32 = WM_APP + 1;
 const RESTORE: u32 = WM_APP + 2;
 const EXIT: u32 = WM_APP + 3;
@@ -137,6 +138,7 @@ struct Ui {
     proxy: Option<ActiveProxy>,
     resume: Resume,
     tray: bool,
+    tray_pending: bool,
     taskbar_created: u32,
 }
 
@@ -299,6 +301,7 @@ impl Ui {
             proxy: None,
             resume,
             tray: false,
+            tray_pending: false,
             taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
         };
         if [
@@ -795,7 +798,7 @@ impl Ui {
             .any(|methods| methods.split(',').any(|method| method == "ts"));
         let timestamp_warning = timestamps && process::enable_tcp_timestamps().is_err();
         let bin = self.folder.join("bin");
-        let session = Session::start(&bin.join("winws.exe"), &bin, args.as_ref())
+        let session = Session::start(&profiles::executable(&self.folder), &bin, args.as_ref())
             .map_err(|err| err.to_string())?;
         self.active = Some(Active {
             session,
@@ -1135,6 +1138,10 @@ impl Ui {
     }
 
     fn restore(&mut self) {
+        self.tray_pending = false;
+        unsafe {
+            KillTimer(self.window, TRAY_RETRY);
+        }
         self.remove_tray();
         unsafe {
             ShowWindow(self.window, SW_RESTORE);
@@ -1367,6 +1374,12 @@ unsafe extern "system" fn window_proc(
                             ui.command(wparam as u16)
                         }
                         WM_TIMER if wparam == TIMER => ui.tick(),
+                        WM_TIMER if wparam == TRAY_RETRY && ui.tray_pending => {
+                            if ui.add_tray() {
+                                ui.tray_pending = false;
+                                KillTimer(window, TRAY_RETRY);
+                            }
+                        }
                         WM_CLOSE => {
                             if ui.active.is_none()
                                 && ui.proxy.is_none()
@@ -1386,9 +1399,10 @@ unsafe extern "system" fn window_proc(
                         },
                         RESTORE => ui.restore(),
                         EXIT => exit = true,
-                        msg if msg == taskbar_created && ui.tray => {
+                        msg if msg == taskbar_created && (ui.tray || ui.tray_pending) => {
                             if !ui.add_tray() {
-                                ui.restore();
+                                ui.tray_pending = true;
+                                SetTimer(window, TRAY_RETRY, 2000, None);
                             }
                         }
                         _ => {}
@@ -1516,13 +1530,15 @@ unsafe fn message_loop(instance: HINSTANCE, class: &[u16], start_in_tray: bool) 
     let initial_focus = ui.core_tab;
     let tray_added = start_in_tray && ui.add_tray();
     SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(ui) as isize);
-    if !tray_added {
-        if start_in_tray {
-            ShowWindow(window, SW_SHOWMINNOACTIVE);
-        } else {
-            ShowWindow(window, SW_SHOW);
-            SetFocus(initial_focus);
+    if start_in_tray {
+        if !tray_added {
+            let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Ui;
+            (*state).tray_pending = true;
+            SetTimer(window, TRAY_RETRY, 2000, None);
         }
+    } else {
+        ShowWindow(window, SW_SHOW);
+        SetFocus(initial_focus);
     }
     PostMessageW(window, WM_COMMAND, RESUME_COMPONENTS as usize, 0);
     PostMessageW(window, WM_COMMAND, CHECK_UPDATE as usize, 0);

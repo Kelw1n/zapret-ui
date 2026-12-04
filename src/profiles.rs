@@ -31,10 +31,19 @@ fn profile(filename: String) -> Option<Profile> {
     Some(Profile { filename, label })
 }
 
+pub fn executable(folder: &Path) -> PathBuf {
+    let v2 = folder.join("bin").join("winws2.exe");
+    if v2.is_file() {
+        v2
+    } else {
+        folder.join("bin").join("winws.exe")
+    }
+}
+
 pub fn scan(folder: &Path) -> Result<Vec<Profile>, String> {
     let entries = fs::read_dir(folder).map_err(|err| format!("Папка недоступна ({err})."))?;
-    if !folder.join("bin").join("winws.exe").is_file() || !folder.join("service.bat").is_file() {
-        return Err("В папке должны быть service.bat и bin\\winws.exe.".into());
+    if !executable(folder).is_file() || !folder.join("service.bat").is_file() {
+        return Err("В папке должны быть service.bat и bin\\winws.exe или bin\\winws2.exe.".into());
     }
     let mut profiles = Vec::new();
     for entry in entries {
@@ -97,7 +106,14 @@ pub fn save(folder: &Path, selection: &str) -> io::Result<()> {
 pub fn launch_args(folder: &Path, filename: &str) -> Result<String, String> {
     let input = fs::read_to_string(folder.join(filename))
         .map_err(|err| format!("Не удалось прочитать стратегию. {err}"))?;
-    let command = r#""%BIN%winws.exe""#;
+    let command = if executable(folder)
+        .file_name()
+        .is_some_and(|name| name == "winws2.exe")
+    {
+        r#""%BIN%winws2.exe""#
+    } else {
+        r#""%BIN%winws.exe""#
+    };
     let unsupported = || "В стратегии не найдена поддерживаемая команда winws.exe.".to_owned();
     let mut lines = input.lines();
     let mut first = None;
@@ -114,7 +130,10 @@ pub fn launch_args(folder: &Path, filename: &str) -> Result<String, String> {
         if let Some(continuation) = trimmed.strip_suffix('^') {
             source.push_str(continuation.trim_end());
             source.push(' ');
-            line = lines.next().ok_or_else(unsupported)?;
+            line = lines
+                .by_ref()
+                .find(|line| !line.trim().is_empty())
+                .ok_or_else(unsupported)?;
         } else {
             source.push_str(trimmed);
             break;
@@ -144,6 +163,29 @@ pub fn launch_args(folder: &Path, filename: &str) -> Result<String, String> {
         Err(err) => return Err(format!("Не удалось прочитать настройки Game Filter. {err}")),
     };
 
+    let lua = format!("{}\\", folder.join("lua").display());
+    let ws_mode = fs::read_to_string(folder.join("utils/youtube_ws.enabled")).unwrap_or_default();
+    let mode = ws_mode
+        .lines()
+        .find_map(|line| line.strip_prefix("mode="))
+        .unwrap_or("ws-disorder");
+    let actions = match mode {
+        "disabled" => "",
+        "ws-fake" => "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+        "ws-disorder2" => "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
+        _ => "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero",
+    };
+    let mut ws_options = String::new();
+    let mut ws_profile = String::new();
+    if mode != "disabled" {
+        ws_options = format!(
+            r#"--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"{lua}wssize-compensate.lua" --lua-init=@"{lua}wssize-retry.lua""#
+        );
+        if mode == "ws-fake" {
+            ws_options.push_str(" --blob=gz:0x00000000");
+        }
+        ws_profile = format!("--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello {actions} --new");
+    }
     let bin = format!("{}\\", folder.join("bin").display());
     let lists = format!("{}\\", folder.join("lists").display());
     let mut pieces = source.split('%');
@@ -151,6 +193,9 @@ pub fn launch_args(folder: &Path, filename: &str) -> Result<String, String> {
     while let Some(variable) = pieces.next() {
         args.push_str(match variable {
             "BIN" => &bin,
+            "LUA" => &lua,
+            "YoutubeWSOptions" => &ws_options,
+            "YoutubeWSProfile" => &ws_profile,
             "LISTS" => &lists,
             "GameFilterTCP" => tcp,
             "GameFilterUDP" => udp,

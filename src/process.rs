@@ -124,11 +124,15 @@ pub fn winws_running() -> io::Result<bool> {
         ..Default::default()
     };
     checked(unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) })?;
-    let name = wide("winws.exe");
     loop {
-        let matches = name.iter().zip(entry.szExeFile).all(|(&expected, actual)| {
-            expected == actual || ((65..=90).contains(&actual) && expected == actual + 32)
-        });
+        let length = entry
+            .szExeFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
+        let matches =
+            name.eq_ignore_ascii_case("winws.exe") || name.eq_ignore_ascii_case("winws2.exe");
         if matches {
             return Ok(true);
         }

@@ -138,6 +138,7 @@ impl Scheduler {
             let trigger: ILogonTrigger =
                 definition.Triggers()?.Create(TASK_TRIGGER_LOGON)?.cast()?;
             trigger.SetUserId(&sid)?;
+            trigger.SetDelay(&BSTR::from("PT15S"))?;
 
             let action: IExecAction = definition.Actions()?.Create(TASK_ACTION_EXEC)?.cast()?;
             let path = executable.as_os_str().encode_wide().collect::<Vec<_>>();
