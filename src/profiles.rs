@@ -261,3 +261,33 @@ fn with_soundcloud_lists(lists: &Path, mut command: String) -> Result<String, St
     }
     Ok(command)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn v2_continuations_keep_final_lua_arguments() {
+        let root = std::env::temp_dir().join(format!("zapret-parser-{}", std::process::id()));
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("lists")).unwrap();
+        fs::write(root.join("bin/winws2.exe"), []).unwrap();
+        fs::write(
+            root.join("general.bat"),
+            concat!(
+                "start \"zapret\" /min \"%BIN%winws2.exe\" --wf-tcp-out=443 %YoutubeWSOptions% ^\n",
+                "\n",
+                "--lua-init=@\"%LUA%zapret-lib.lua\" ^\n",
+                "\n",
+                "%YoutubeWSProfile% --filter-tcp=443 --lua-desync=fake\n"
+            ),
+        )
+        .unwrap();
+        let args = launch_args(&root, "general.bat").unwrap();
+        assert!(args.contains("--wf-tcp-out=443"));
+        assert!(args.contains("zapret-lib.lua"));
+        assert!(args.contains("--name=GooglevideoWS"));
+        assert!(args.ends_with("--lua-desync=fake"));
+        assert!(!args.contains('%'));
+        fs::remove_dir_all(root).unwrap();
+    }
+}

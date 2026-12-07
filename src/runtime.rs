@@ -533,7 +533,7 @@ fn check(result: i32) -> Result<(), String> {
     }
 }
 
-fn download(host: &str, path: &str, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn download(host: &str, path: &str, limit: usize) -> Result<Vec<u8>, String> {
     unsafe {
         let agent = wide(concat!("ZapretUI/", env!("CARGO_PKG_VERSION")));
         let proxy = env::var("HTTPS_PROXY")

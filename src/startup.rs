@@ -187,6 +187,22 @@ pub fn toggle() -> Result<State, String> {
         .map_err(|error| error.to_string())
 }
 
+pub fn refresh_after_update() -> Result<(), String> {
+    let scheduler = Scheduler::connect()?;
+    let executable = protected_executable().map_err(|error| error.to_string())?;
+    if scheduler
+        .state(&executable)
+        .map_err(|error| error.to_string())?
+        != State::Off
+    {
+        install_copy(&executable).map_err(|error| error.to_string())?;
+        scheduler
+            .set(State::OtherPath, &executable)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn protected_root() -> io::Result<PathBuf> {
     unsafe {
         let mut folder = null_mut();

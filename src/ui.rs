@@ -5,7 +5,11 @@ use std::{
     os::windows::io::{FromRawHandle, OwnedHandle},
     path::PathBuf,
     ptr::{null, null_mut},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -58,8 +62,14 @@ const SELECT: u16 = 104;
 const PROXY_TOGGLE: u16 = 105;
 const PROXY_COPY: u16 = 106;
 const PORT_EDIT: u16 = 107;
+const DIAGNOSE: u16 = 116;
+const APPLY_BEST: u16 = 117;
+const TAB_DIAGNOSTICS: u16 = 118;
+const APP_CHECK: u16 = 119;
+const APP_INSTALL: u16 = 120;
 const TIMER: usize = 1;
 const TRAY_RETRY: usize = 2;
+const UPDATE_POLL: usize = 3;
 const TRAY: u32 = WM_APP + 1;
 const RESTORE: u32 = WM_APP + 2;
 const EXIT: u32 = WM_APP + 3;
@@ -94,6 +104,7 @@ enum Tab {
     Core,
     Proxy,
     Updates,
+    Diagnostics,
 }
 
 struct CoreSwitch {
@@ -103,8 +114,30 @@ struct CoreSwitch {
     rollback: bool,
 }
 
+enum AppWork {
+    Check(Receiver<Result<Option<crate::app_update::Release>, String>>),
+    Download(Receiver<Result<PathBuf, String>>),
+}
+struct DiagnosticsWork {
+    receiver: Receiver<crate::diagnostics::Event>,
+    cancel: Arc<AtomicBool>,
+    restore: Option<usize>,
+    started: bool,
+}
+
 struct Ui {
     window: HWND,
+    diagnostics_tab: HWND,
+    diagnose: HWND,
+    apply_best: HWND,
+    diagnostics_status: HWND,
+    app_check: HWND,
+    app_install: HWND,
+    app_status: HWND,
+    app_release: Option<crate::app_update::Release>,
+    app_work: Option<AppWork>,
+    diagnostics: Option<DiagnosticsWork>,
+    best: Option<String>,
     version_text: HWND,
     core_tab: HWND,
     proxy_tab: HWND,
@@ -144,6 +177,9 @@ struct Ui {
 
 impl Drop for Ui {
     fn drop(&mut self) {
+        if let Some(work) = &self.diagnostics {
+            work.cancel.store(true, Ordering::Relaxed);
+        }
         self.remove_tray();
         unsafe {
             for font in self.fonts {
@@ -261,10 +297,27 @@ impl Ui {
         let resume = Resume::load();
         let ui = Self {
             window,
+            diagnostics_tab: layout.button("ПОДБОР", (600, 70, 141, 33), TAB_DIAGNOSTICS),
+            diagnose: layout.button("ПРОВЕРИТЬ СТРАТЕГИИ", (15, 117, 270, 34), DIAGNOSE),
+            apply_best: layout.button("ПРИМЕНИТЬ ЛУЧШУЮ", (293, 117, 270, 34), APPLY_BEST),
+            diagnostics_status: layout.label(
+                "Нажми проверку. Она временно переключит стратегии и восстановит текущий запуск.",
+                (24, 202, 704, 245),
+            ),
+            app_check: layout.button("ПРОВЕРИТЬ UI", (15, 420, 230, 34), APP_CHECK),
+            app_install: layout.button("ОБНОВИТЬ UI", (253, 420, 230, 34), APP_INSTALL),
+            app_status: layout.label(
+                concat!("Интерфейс ", env!("CARGO_PKG_VERSION")),
+                (24, 365, 704, 48),
+            ),
+            app_release: None,
+            app_work: None,
+            diagnostics: None,
+            best: None,
             core_tab: layout.button("ZAPRET", (15, 70, 113, 33), TAB_CORE),
             proxy_tab: layout.button("TG WS PROXY", (135, 70, 151, 33), TAB_PROXY),
-            updates_tab: layout.button("ОБНОВЛЕНИЯ", (293, 70, 163, 33), TAB_UPDATES),
-            startup_button: layout.button("АВТОЗАПУСК", (464, 70, 239, 33), AUTOSTART),
+            updates_tab: layout.button("ОБНОВЛЕНИЯ", (293, 70, 149, 33), TAB_UPDATES),
+            startup_button: layout.button("АВТОЗАПУСК", (450, 70, 142, 33), AUTOSTART),
             startup_state: startup::query().ok(),
             select: layout.button("Выбрать стратегию", (15, 117, 293, 34), SELECT),
             start: layout.button("ЗАПУСТИТЬ", (316, 117, 158, 34), START),
@@ -286,7 +339,7 @@ impl Ui {
             check_update: layout.button("ПРОВЕРИТЬ", (15, 117, 167, 34), CHECK_UPDATE),
             install_update: layout.button("ОБНОВИТЬ ZAPRET", (190, 117, 228, 34), INSTALL_UPDATE),
             rollback: layout.button("ОТКАТИТЬ ЯДРО", (426, 117, 214, 34), ROLLBACK),
-            update_status: layout.label("", (24, 202, 704, 245)),
+            update_status: layout.label("", (24, 202, 704, 155)),
             fonts: layout.fonts,
             folder: PathBuf::new(),
             installed: None,
@@ -312,6 +365,13 @@ impl Ui {
             ui.proxy_tab,
             ui.updates_tab,
             ui.startup_button,
+            ui.diagnostics_tab,
+            ui.diagnose,
+            ui.apply_best,
+            ui.diagnostics_status,
+            ui.app_check,
+            ui.app_install,
+            ui.app_status,
             ui.select,
             ui.start,
             ui.stop,
@@ -347,6 +407,15 @@ impl Ui {
         }
         set_text(ui.proxy_status, "Остановлен. Адрес подключения: 127.0.0.1.");
         ui.select_tab(Tab::Core);
+        if std::env::args_os().skip(1).any(|arg| arg == "--updated") {
+            if let Err(error) = startup::refresh_after_update() {
+                set_text(
+                    ui.app_status,
+                    format!("Обнови автозапуск кнопкой в окне. {error}"),
+                );
+            }
+            ui.startup_state = startup::query().ok();
+        }
         ui.show_startup_state();
         Ok(ui)
     }
@@ -375,7 +444,14 @@ impl Ui {
                     self.install_update,
                     self.rollback,
                     self.update_status,
+                    self.app_check,
+                    self.app_install,
+                    self.app_status,
                 ][..],
+            ),
+            (
+                Tab::Diagnostics,
+                &[self.diagnose, self.apply_best, self.diagnostics_status][..],
             ),
         ] {
             for &control in controls {
@@ -617,9 +693,9 @@ impl Ui {
 
     fn show_startup_state(&self) {
         let label = match self.startup_state {
-            Some(StartupState::On) => "АВТОЗАПУСК ВКЛ",
-            Some(StartupState::Off) => "АВТОЗАПУСК ВЫКЛ",
-            Some(StartupState::OtherPath) => "ОБНОВИТЬ АВТОЗАПУСК",
+            Some(StartupState::On) => "АВТО ВКЛ",
+            Some(StartupState::Off) => "АВТО ВЫКЛ",
+            Some(StartupState::OtherPath) => "ОБНОВИТЬ АВТО",
             None => "АВТОЗАПУСК",
         };
         set_text(self.startup_button, label);
@@ -657,14 +733,18 @@ impl Ui {
         let switching = active.is_some_and(|item| item.index != self.selected);
         let installing = matches!(self.update_work, Some(UpdateWork::Install(_)))
             || self.pending_update.is_some();
-        let busy = self.update_work.is_some() || self.pending_update.is_some();
+        let busy = self.update_work.is_some()
+            || self.pending_update.is_some()
+            || self.diagnostics.is_some()
+            || self.app_work.is_some();
         let can_start = !self.profiles.is_empty()
             && !stopping
             && !installing
+            && self.diagnostics.is_none()
             && (active.is_none() || switching);
         set_text(
             self.updates_tab,
-            if self.available.is_some() {
+            if self.available.is_some() || self.app_release.is_some() {
                 "ОБНОВЛЕНИЯ *"
             } else {
                 "ОБНОВЛЕНИЯ"
@@ -699,11 +779,31 @@ impl Ui {
         );
         unsafe {
             EnableWindow(self.start, can_start as i32);
+            EnableWindow(self.diagnose, (!busy || self.diagnostics.is_some()) as i32);
+            EnableWindow(self.apply_best, (!busy && self.best.is_some()) as i32);
+            EnableWindow(self.app_check, !busy as i32);
+            EnableWindow(
+                self.app_install,
+                (!busy && self.app_release.is_some()) as i32,
+            );
+            set_text(
+                self.diagnose,
+                if self.diagnostics.is_some() {
+                    "ОТМЕНИТЬ ПРОВЕРКУ"
+                } else {
+                    "ПРОВЕРИТЬ СТРАТЕГИИ"
+                },
+            );
             EnableWindow(
                 self.stop,
-                (!stopping && (active.is_some() || self.resume.strategy.is_some())) as i32,
+                (!stopping
+                    && self.diagnostics.is_none()
+                    && (active.is_some() || self.resume.strategy.is_some())) as i32,
             );
-            EnableWindow(self.select, (!self.profiles.is_empty() && !stopping) as i32);
+            EnableWindow(
+                self.select,
+                (!self.profiles.is_empty() && !stopping && self.diagnostics.is_none()) as i32,
+            );
             EnableWindow(self.check_update, !busy as i32);
             EnableWindow(
                 self.rollback,
@@ -717,6 +817,7 @@ impl Ui {
                 (self.core_tab, Tab::Core),
                 (self.proxy_tab, Tab::Proxy),
                 (self.updates_tab, Tab::Updates),
+                (self.diagnostics_tab, Tab::Diagnostics),
             ] {
                 SetWindowLongPtrW(button, GWLP_USERDATA, isize::from(self.tab == tab));
                 InvalidateRect(button, null(), 1);
@@ -959,6 +1060,7 @@ impl Ui {
     }
 
     fn tick(&mut self) {
+        self.poll_tools();
         if let Some(active) = &self.active {
             match active.session.exit_code() {
                 Ok(None) => {}
@@ -1030,13 +1132,238 @@ impl Ui {
             && self.proxy.is_none()
             && self.update_work.is_none()
             && self.pending_update.is_none()
+            && self.diagnostics.is_none()
+            && self.app_work.is_none()
         {
             unsafe { KillTimer(self.window, TIMER) };
         }
     }
 
+    fn start_diagnostics(&mut self) -> Result<(), String> {
+        if let Some(work) = &self.diagnostics {
+            work.cancel.store(true, Ordering::Relaxed);
+            set_text(self.diagnostics_status, "Отмена после текущей проверки...");
+            return Ok(());
+        }
+        if self.app_work.is_some() || self.update_work.is_some() || self.pending_update.is_some() {
+            return Err("Дождись завершения обновления.".into());
+        }
+        let restore = self.active.as_ref().map(|active| active.index);
+        self.ensure_timer()?;
+        self.stop(None)?;
+        let (sender, receiver) = mpsc::channel();
+        self.diagnostics = Some(DiagnosticsWork {
+            receiver,
+            cancel: Arc::new(AtomicBool::new(false)),
+            restore,
+            started: false,
+        });
+        drop(sender);
+        self.best = None;
+        set_text(self.diagnostics_status, "Подготовка проверки...");
+        self.buttons();
+        Ok(())
+    }
+
+    fn check_interface(&mut self) -> Result<(), String> {
+        self.ensure_timer()?;
+        let (sender, receiver) = mpsc::channel();
+        thread::Builder::new()
+            .name("interface-check".into())
+            .spawn(move || {
+                let _ = sender.send(crate::app_update::latest());
+            })
+            .map_err(|error| error.to_string())?;
+        self.app_work = Some(AppWork::Check(receiver));
+        set_text(self.app_status, "Проверка обновлений интерфейса...");
+        self.buttons();
+        Ok(())
+    }
+
+    fn download_interface(&mut self) -> Result<(), String> {
+        if self.update_work.is_some() || self.pending_update.is_some() {
+            return Err("Дождись обновления ядра.".into());
+        }
+        let Some(release) = self.app_release.clone() else {
+            return Ok(());
+        };
+        self.ensure_timer()?;
+        let (sender, receiver) = mpsc::channel();
+        thread::Builder::new()
+            .name("interface-download".into())
+            .spawn(move || {
+                let _ = sender.send(crate::app_update::prepare(&release));
+            })
+            .map_err(|error| error.to_string())?;
+        self.app_work = Some(AppWork::Download(receiver));
+        set_text(
+            self.app_status,
+            "Загрузка интерфейса. После проверки приложение перезапустится...",
+        );
+        self.buttons();
+        Ok(())
+    }
+
+    fn poll_tools(&mut self) {
+        if let Some(work) = &mut self.diagnostics {
+            if !work.started && self.active.is_none() {
+                let (sender, receiver) = mpsc::channel();
+                work.receiver = receiver;
+                work.started = true;
+                let cancel = work.cancel.clone();
+                let folder = self.folder.clone();
+                thread::spawn(move || crate::diagnostics::run(folder, cancel, sender));
+            }
+        }
+        let event = self
+            .diagnostics
+            .as_ref()
+            .filter(|work| work.started)
+            .map(|work| work.receiver.try_recv());
+        match event {
+            Some(Ok(crate::diagnostics::Event::Progress(text))) => {
+                set_text(self.diagnostics_status, text)
+            }
+            Some(Ok(crate::diagnostics::Event::Finished(rows))) => {
+                let work = self.diagnostics.take().unwrap();
+                let cancelled = work.cancel.load(Ordering::Relaxed);
+                self.best = if cancelled {
+                    None
+                } else {
+                    rows.first()
+                        .filter(|row| row.passed > 0)
+                        .map(|row| row.filename.clone())
+                };
+                let mut text = if cancelled {
+                    "Проверка отменена.\n".to_owned()
+                } else {
+                    "Результаты HTTPS / TLS (успешно из 4):\n".to_owned()
+                };
+                for row in rows.iter().take(7) {
+                    text.push_str(&format!(
+                        "{} / {} из 4 / {} мс\n",
+                        row.label, row.passed, row.milliseconds
+                    ));
+                }
+                if rows.is_empty() {
+                    text.push_str("Результатов нет. Проверь запуск стратегий.");
+                }
+                set_text(self.diagnostics_status, text);
+                if let Some(index) = work.restore {
+                    if let Err(error) = self.launch(index) {
+                        set_text(self.status, error);
+                    }
+                }
+                self.buttons();
+            }
+            Some(Ok(crate::diagnostics::Event::Failed(error))) => {
+                let work = self.diagnostics.take().unwrap();
+                set_text(self.diagnostics_status, error);
+                if let Some(index) = work.restore {
+                    if let Err(error) = self.launch(index) {
+                        set_text(self.status, error);
+                    }
+                }
+                self.buttons();
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                let work = self.diagnostics.take().unwrap();
+                set_text(self.diagnostics_status, "Проверка прервалась.");
+                if let Some(index) = work.restore {
+                    let _ = self.launch(index);
+                }
+                self.buttons();
+            }
+            _ => {}
+        }
+        match self.app_work.take() {
+            Some(AppWork::Check(receiver)) => match receiver.try_recv() {
+                Ok(Ok(release)) => {
+                    let text = release.as_ref().map_or_else(
+                        || {
+                            format!(
+                                "Интерфейс {} / актуальная версия.",
+                                env!("CARGO_PKG_VERSION")
+                            )
+                        },
+                        |release| format!("Доступен интерфейс {}.", release.version),
+                    );
+                    self.app_release = release;
+                    set_text(self.app_status, text);
+                    self.buttons();
+                }
+                Ok(Err(error)) => {
+                    set_text(self.app_status, error);
+                    self.buttons();
+                }
+                Err(TryRecvError::Empty) => self.app_work = Some(AppWork::Check(receiver)),
+                Err(_) => {
+                    set_text(self.app_status, "Проверка UI прервалась.");
+                    self.buttons();
+                }
+            },
+            Some(AppWork::Download(receiver)) => match receiver.try_recv() {
+                Ok(Ok(path)) => match crate::app_update::install(&path) {
+                    Ok(()) => unsafe {
+                        PostMessageW(self.window, EXIT, 0, 0);
+                    },
+                    Err(error) => {
+                        set_text(self.app_status, error);
+                        self.buttons();
+                    }
+                },
+                Ok(Err(error)) => {
+                    set_text(self.app_status, error);
+                    self.buttons();
+                }
+                Err(TryRecvError::Empty) => self.app_work = Some(AppWork::Download(receiver)),
+                Err(_) => {
+                    set_text(self.app_status, "Загрузка UI прервалась.");
+                    self.buttons();
+                }
+            },
+            None => {}
+        }
+    }
+
     fn command(&mut self, id: u16) {
+        if self.diagnostics.is_some()
+            && matches!(
+                id,
+                START
+                    | STOP
+                    | SELECT
+                    | INSTALL_UPDATE
+                    | CHECK_UPDATE
+                    | ROLLBACK
+                    | APP_INSTALL
+                    | APP_CHECK
+                    | APPLY_BEST
+            )
+        {
+            return;
+        }
         let result = match id {
+            TAB_DIAGNOSTICS => {
+                self.select_tab(Tab::Diagnostics);
+                Ok(())
+            }
+            DIAGNOSE => self.start_diagnostics(),
+            APPLY_BEST => {
+                if let Some(index) = self
+                    .best
+                    .as_ref()
+                    .and_then(|name| self.profiles.iter().position(|p| &p.filename == name))
+                {
+                    self.selected = index;
+                    self.remember();
+                    self.start_or_switch()
+                } else {
+                    Ok(())
+                }
+            }
+            APP_CHECK if self.app_work.is_none() => self.check_interface(),
+            APP_INSTALL if self.app_work.is_none() => self.download_interface(),
             AUTOSTART => {
                 self.toggle_startup();
                 Ok(())
@@ -1097,7 +1424,11 @@ impl Ui {
         };
         if let Err(err) = result {
             set_text(
-                if matches!(id, PROXY_TOGGLE | PROXY_COPY) {
+                if matches!(id, DIAGNOSE | APPLY_BEST) {
+                    self.diagnostics_status
+                } else if matches!(id, APP_CHECK | APP_INSTALL) {
+                    self.app_status
+                } else if matches!(id, PROXY_TOGGLE | PROXY_COPY) {
                     self.proxy_status
                 } else if matches!(id, CHECK_UPDATE | INSTALL_UPDATE | ROLLBACK) {
                     self.update_status
@@ -1374,6 +1705,17 @@ unsafe extern "system" fn window_proc(
                             ui.command(wparam as u16)
                         }
                         WM_TIMER if wparam == TIMER => ui.tick(),
+                        WM_TIMER
+                            if wparam == UPDATE_POLL
+                                && ui.app_work.is_none()
+                                && ui.update_work.is_none()
+                                && ui.diagnostics.is_none()
+                                && ui.pending_update.is_none() =>
+                        {
+                            if let Err(error) = ui.check_interface() {
+                                set_text(ui.app_status, error);
+                            }
+                        }
                         WM_TIMER if wparam == TRAY_RETRY && ui.tray_pending => {
                             if ui.add_tray() {
                                 ui.tray_pending = false;
@@ -1384,6 +1726,7 @@ unsafe extern "system" fn window_proc(
                             if ui.active.is_none()
                                 && ui.proxy.is_none()
                                 && !matches!(ui.update_work, Some(UpdateWork::Install(_)))
+                                && !matches!(ui.app_work, Some(AppWork::Download(_)))
                             {
                                 exit = true;
                             } else if ui.add_tray() {
@@ -1542,6 +1885,8 @@ unsafe fn message_loop(instance: HINSTANCE, class: &[u16], start_in_tray: bool) 
     }
     PostMessageW(window, WM_COMMAND, RESUME_COMPONENTS as usize, 0);
     PostMessageW(window, WM_COMMAND, CHECK_UPDATE as usize, 0);
+    PostMessageW(window, WM_COMMAND, APP_CHECK as usize, 0);
+    SetTimer(window, UPDATE_POLL, 6 * 60 * 60 * 1000, None);
 
     let mut msg: MSG = zeroed();
     loop {
