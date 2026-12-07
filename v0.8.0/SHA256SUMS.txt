@@ -1,0 +1,2 @@
+d18708d3e7819da82eef5cef0eaf6d05f3dd130e368b4c43ffbf0038c3a20458  ZapretUI.exe
+33ae4c5f2ff9556a00776ba19de20e43a6804cd9653784dcb301d288d5ed82ab  ZapretUI-source.zip
