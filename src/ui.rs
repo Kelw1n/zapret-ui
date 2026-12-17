@@ -892,11 +892,8 @@ impl Ui {
         let profile = &self.profiles[index];
         let args = profiles::launch_args(&self.folder, &profile.filename)?;
         // The official launcher enables timestamps. Keep that setup for profiles
-        // which specifically ask winws to use the TCP timestamp option.
-        let timestamps = args
-            .split_ascii_whitespace()
-            .filter_map(|arg| arg.strip_prefix("--dpi-desync-fooling="))
-            .any(|methods| methods.split(',').any(|method| method == "ts"));
+        // which ask winws / winws2 to use the TCP timestamp option.
+        let timestamps = profiles::needs_tcp_timestamps(&args);
         let timestamp_warning = timestamps && process::enable_tcp_timestamps().is_err();
         let bin = self.folder.join("bin");
         let session = Session::start(&profiles::executable(&self.folder), &bin, args.as_ref())
@@ -1234,14 +1231,15 @@ impl Ui {
                         .filter(|row| row.passed > 0)
                         .map(|row| row.filename.clone())
                 };
+                let total = crate::diagnostics::TOTAL_CHECKS;
                 let mut text = if cancelled {
                     "Проверка отменена.\n".to_owned()
                 } else {
-                    "Результаты HTTPS / TLS (успешно из 4):\n".to_owned()
+                    format!("Результаты HTTPS / TLS (успешно из {total}):\n")
                 };
                 for row in rows.iter().take(7) {
                     text.push_str(&format!(
-                        "{} / {} из 4 / {} мс\n",
+                        "{} / {} из {total} / {} мс\n",
                         row.label, row.passed, row.milliseconds
                     ));
                 }

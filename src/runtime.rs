@@ -16,13 +16,13 @@ use zip::ZipArchive;
 
 use crate::{profiles, startup, wide};
 
-const BUNDLED: Version = Version(1, 10, 4);
-const CORE: &[u8] = include_bytes!("../assets/runtime/zapret-1.10.4.zip");
+const BUNDLED: Version = Version(2, 0, 0);
+const CORE: &[u8] = include_bytes!("../assets/runtime/zapret-2.0.0.zip");
 const DIVERT_LICENSE: &[u8] = include_bytes!("../assets/runtime/WinDivert-LICENSE.txt");
 const CORE_LICENSE: &[u8] = include_bytes!("../assets/runtime/Zapret-LICENSE.txt");
 const PROXY: &[u8] = include_bytes!("../assets/runtime/telegram-1.11.2.zip");
 const ORIGIN: &str = "/Flowseal/zapret-discord-youtube/releases";
-const BUNDLED_SHA256: &str = "291af673bd0238506f9548e0e94ca0abf244000f4c9a06960544fb01c5f97b34";
+const BUNDLED_SHA256: &str = "d684dd566ff286a4c4fc5615e06455058859f01e98142e2853468a9509ac3d70";
 const LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -116,7 +116,21 @@ pub fn prepare_core(previous: &Path) -> Result<CoreState, String> {
     fs::create_dir_all(&root).map_err(|err| err.to_string())?;
     match fs::read_to_string(root.join("active.txt")) {
         Ok(record) => match installed_pair(&root, &record) {
-            (Some(active), previous) => return Ok(CoreState { active, previous }),
+            (Some(active), previous) => {
+                // Upgrade older cores to the newly bundled Flowseal release unless
+                // the user explicitly rolled back from a bundled or newer core.
+                if active.version < BUNDLED && previous.as_ref().is_none_or(|p| p.version < BUNDLED)
+                {
+                    let bundled = reinstall(&root, BUNDLED)?;
+                    carry_settings(&active.folder, &bundled.folder)?;
+                    save_state(&root, &bundled, Some(&active))?;
+                    return Ok(CoreState {
+                        active: bundled,
+                        previous: Some(active),
+                    });
+                }
+                return Ok(CoreState { active, previous });
+            }
             (None, Some(active)) => {
                 save_state(&root, &active, None)?;
                 return Ok(CoreState {
@@ -623,7 +637,7 @@ mod tests {
     #[test]
     fn rejects_prereleases_unofficial_assets_and_missing_checksums() {
         let mut metadata = serde_json::json!({
-            "tag_name": "1.10.4",
+            "tag_name": BUNDLED.to_string(),
             "draft": false,
             "prerelease": false,
             "assets": [{
@@ -643,5 +657,23 @@ mod tests {
         metadata["assets"][0]["digest"] = format!("sha256:{BUNDLED_SHA256}").into();
         metadata["assets"][0]["browser_download_url"] = "https://example.com/asset.zip".into();
         assert!(parse(&metadata).is_err());
+    }
+
+    #[test]
+    fn bundled_core_installs_and_parses_all_strategies() {
+        let root = std::env::temp_dir().join(format!("zapret-core-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let installed = install_core(&root, BUNDLED, CORE).unwrap();
+        assert_eq!(installed.version, Version(2, 0, 0));
+        assert!(installed.folder.join("bin/winws2.exe").is_file());
+        let alt11 = profiles::launch_args(&installed.folder, "general (ALT11).bat").unwrap();
+        assert!(profiles::needs_tcp_timestamps(&alt11));
+        assert!(alt11.contains("soundcloud-hosts.txt"));
+        assert!(alt11.contains("spotify-hosts.txt"));
+        assert!(alt11.contains("soundcloud-ipset.txt"));
+        assert!(alt11.contains("discord-ipset.txt"));
+        assert!(!alt11.contains('%'));
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -11,6 +11,20 @@ use std::{
 };
 use windows_sys::Win32::Networking::WinHttp::*;
 
+const CHECKS: &[(&str, &str)] = &[
+    ("www.youtube.com", "/"),
+    ("discord.com", "/api/v10/gateway"),
+    ("discordapp.com", "/api/v9/gateway"),
+    ("soundcloud.com", "/"),
+    (
+        "a-v2.sndcdn.com",
+        "/assets/images/sc-icons/favicon-48x48-8466dd3758.png",
+    ),
+    ("open.spotify.com", "/"),
+];
+
+pub const TOTAL_CHECKS: usize = CHECKS.len();
+
 pub struct ResultRow {
     pub filename: String,
     pub label: String,
@@ -35,11 +49,11 @@ pub fn run(folder: PathBuf, cancel: Arc<AtomicBool>, sender: Sender<Event>) {
                 break;
             }
             let _ = sender.send(Event::Progress(format!(
-                "Проверка {}...\nYouTube / Discord / SoundCloud / аудио CDN",
+                "Проверка {}...\nYouTube / Discord / Gravecord / SoundCloud / Spotify",
                 profile.label
             )));
             let args = profiles::launch_args(&folder, &profile.filename)?;
-            if args.contains("--dpi-desync-fooling=ts") {
+            if profiles::needs_tcp_timestamps(&args) {
                 let _ = crate::process::enable_tcp_timestamps();
             }
             let worker = Session::start(
@@ -56,18 +70,11 @@ pub fn run(folder: PathBuf, cancel: Arc<AtomicBool>, sender: Sender<Event>) {
                 .map_err(|error| error.to_string())?
                 .is_none()
             {
-                let checks: Vec<_> = [
-                    ("www.youtube.com", "/"),
-                    ("discord.com", "/api/v10/gateway"),
-                    ("soundcloud.com", "/"),
-                    (
-                        "a-v2.sndcdn.com",
-                        "/assets/images/meta/soundcloud-unfurl-2026.jpg",
-                    ),
-                ]
-                .into_iter()
-                .map(|(host, path)| thread::spawn(move || probe(host, path)))
-                .collect();
+                let checks: Vec<_> = CHECKS
+                    .iter()
+                    .copied()
+                    .map(|(host, path)| thread::spawn(move || probe(host, path)))
+                    .collect();
                 for check in checks {
                     passed += usize::from(check.join().unwrap_or(false));
                 }

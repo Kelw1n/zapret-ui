@@ -1,3 +1,4 @@
 soundcloud.com
 sndcdn.com
 soundcloud.cloud
+soundcloud.app.goo.gl

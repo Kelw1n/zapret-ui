@@ -144,24 +144,10 @@ pub fn launch_args(folder: &Path, filename: &str) -> Result<String, String> {
         return Err(unsupported());
     }
 
-    let source = with_soundcloud_lists(&folder.join("lists"), source)?;
+    let source = with_bundled_lists(&folder.join("lists"), source)?;
 
     let flag = folder.join("utils").join("game_filter.enabled");
-    let (tcp, udp) = match fs::read_to_string(flag) {
-        Ok(mode) => match mode
-            .lines()
-            .find(|line| !line.is_empty())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "all" => ("1024-65535", "1024-65535"),
-            "tcp" => ("1024-65535", "12"),
-            _ => ("12", "1024-65535"),
-        },
-        Err(err) if err.kind() == io::ErrorKind::NotFound => ("12", "12"),
-        Err(err) => return Err(format!("Не удалось прочитать настройки Game Filter. {err}")),
-    };
+    let (tcp, udp) = parse_game_filter(&flag)?;
 
     let lua = format!("{}\\", folder.join("lua").display());
     let ws_mode = fs::read_to_string(folder.join("utils/youtube_ws.enabled")).unwrap_or_default();
@@ -197,8 +183,8 @@ pub fn launch_args(folder: &Path, filename: &str) -> Result<String, String> {
             "YoutubeWSOptions" => &ws_options,
             "YoutubeWSProfile" => &ws_profile,
             "LISTS" => &lists,
-            "GameFilterTCP" => tcp,
-            "GameFilterUDP" => udp,
+            "GameFilterTCP" => &tcp,
+            "GameFilterUDP" => &udp,
             _ => {
                 return Err(format!(
                     "Неподдерживаемая переменная в стратегии: %{variable}%."
@@ -232,31 +218,107 @@ pub fn launch_args(folder: &Path, filename: &str) -> Result<String, String> {
     Ok(args)
 }
 
-fn with_soundcloud_lists(lists: &Path, mut command: String) -> Result<String, String> {
-    // Keep Flowseal and user lists intact. Attach the supplement to the same
-    // strategy blocks as the corresponding upstream include list.
-    for (upstream, supplement, filename, content) in [
+pub fn needs_tcp_timestamps(args: &str) -> bool {
+    args.split_ascii_whitespace().any(|arg| {
+        if let Some(methods) = arg.strip_prefix("--dpi-desync-fooling=") {
+            methods.split(',').any(|method| method == "ts")
+        } else if let Some(action) = arg.strip_prefix("--lua-desync=") {
+            action
+                .split(':')
+                .skip(1)
+                .any(|param| param.starts_with("tcp_ts=") || param == "tcp_ts_up")
+        } else {
+            false
+        }
+    })
+}
+
+fn parse_game_filter(flag: &Path) -> Result<(String, String), String> {
+    let content = match fs::read_to_string(flag) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(("12".to_owned(), "12".to_owned()));
+        }
+        Err(err) => return Err(format!("Не удалось прочитать настройки Game Filter. {err}")),
+    };
+    let mut mode = None;
+    let mut tcp = None;
+    let mut udp = None;
+    for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(value) = line.strip_prefix("mode=") {
+            mode = Some(value.trim().to_ascii_lowercase());
+        } else if let Some(value) = line.strip_prefix("tcp=") {
+            let value = value.trim();
+            if !value.is_empty() {
+                tcp = Some(value.to_owned());
+            }
+        } else if let Some(value) = line.strip_prefix("udp=") {
+            let value = value.trim();
+            if !value.is_empty() {
+                udp = Some(value.to_owned());
+            }
+        } else if mode.is_none() {
+            mode = Some(line.to_ascii_lowercase());
+        }
+    }
+    let default_tcp = tcp.unwrap_or_else(|| "1024-65535".to_owned());
+    let default_udp = udp.unwrap_or_else(|| "1024-65535".to_owned());
+    Ok(match mode.as_deref().unwrap_or("") {
+        "disabled" => ("12".to_owned(), "12".to_owned()),
+        "all" => (default_tcp, default_udp),
+        "tcp" => (default_tcp, "12".to_owned()),
+        _ => ("12".to_owned(), default_udp),
+    })
+}
+
+fn with_bundled_lists(lists: &Path, mut command: String) -> Result<String, String> {
+    // Keep Flowseal and user lists intact. Attach supplements to the same
+    // strategy blocks as the corresponding upstream include lists.
+    for (upstream, supplements) in [
         (
             r#"--hostlist="%LISTS%list-general.txt""#,
-            r#"--hostlist="%LISTS%soundcloud-hosts.txt""#,
-            "soundcloud-hosts.txt",
-            include_bytes!("../assets/soundcloud/hosts.txt").as_slice(),
+            &[
+                (
+                    r#"--hostlist="%LISTS%soundcloud-hosts.txt""#,
+                    "soundcloud-hosts.txt",
+                    include_bytes!("../assets/soundcloud/hosts.txt").as_slice(),
+                ),
+                (
+                    r#"--hostlist="%LISTS%spotify-hosts.txt""#,
+                    "spotify-hosts.txt",
+                    include_bytes!("../assets/spotify/hosts.txt").as_slice(),
+                ),
+            ][..],
         ),
         (
             r#"--ipset="%LISTS%ipset-all.txt""#,
-            r#"--ipset="%LISTS%soundcloud-ipset.txt""#,
-            "soundcloud-ipset.txt",
-            include_bytes!("../assets/soundcloud/ipset.txt").as_slice(),
+            &[
+                (
+                    r#"--ipset="%LISTS%soundcloud-ipset.txt""#,
+                    "soundcloud-ipset.txt",
+                    include_bytes!("../assets/soundcloud/ipset.txt").as_slice(),
+                ),
+                (
+                    r#"--ipset="%LISTS%discord-ipset.txt""#,
+                    "discord-ipset.txt",
+                    include_bytes!("../assets/discord/ipset.txt").as_slice(),
+                ),
+            ][..],
         ),
     ] {
         if command.contains(upstream) {
-            let path = lists.join(filename);
-            if fs::read(&path).as_deref().ok() != Some(content) {
-                fs::write(path, content).map_err(|err| {
-                    format!("Не удалось записать список SoundCloud {filename}. {err}")
-                })?;
+            let mut replacement = upstream.to_owned();
+            for &(flag, filename, content) in supplements {
+                let path = lists.join(filename);
+                if fs::read(&path).as_deref().ok() != Some(content) {
+                    fs::write(&path, content).map_err(|err| {
+                        format!("Не удалось записать встроенный список {filename}. {err}")
+                    })?;
+                }
+                replacement.push(' ');
+                replacement.push_str(flag);
             }
-            command = command.replace(upstream, &format!("{upstream} {supplement}"));
+            command = command.replace(upstream, &replacement);
         }
     }
     Ok(command)
@@ -278,7 +340,7 @@ mod tests {
                 "\n",
                 "--lua-init=@\"%LUA%zapret-lib.lua\" ^\n",
                 "\n",
-                "%YoutubeWSProfile% --filter-tcp=443 --lua-desync=fake\n"
+                "%YoutubeWSProfile% --filter-tcp=443 --hostlist=\"%LISTS%list-general.txt\" --ipset=\"%LISTS%ipset-all.txt\" --lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=8\n"
             ),
         )
         .unwrap();
@@ -286,8 +348,43 @@ mod tests {
         assert!(args.contains("--wf-tcp-out=443"));
         assert!(args.contains("zapret-lib.lua"));
         assert!(args.contains("--name=GooglevideoWS"));
-        assert!(args.ends_with("--lua-desync=fake"));
+        assert!(args.contains("soundcloud-hosts.txt"));
+        assert!(args.contains("spotify-hosts.txt"));
+        assert!(args.contains("soundcloud-ipset.txt"));
+        assert!(args.contains("discord-ipset.txt"));
+        assert!(needs_tcp_timestamps(&args));
         assert!(!args.contains('%'));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn detects_tcp_timestamps_in_v1_and_v2() {
+        assert!(needs_tcp_timestamps("--dpi-desync-fooling=ts"));
+        assert!(needs_tcp_timestamps("--dpi-desync-fooling=badseq,ts"));
+        assert!(needs_tcp_timestamps("--lua-desync=fake:blob=stun2:tcp_ts=-600000:repeats=8"));
+        assert!(needs_tcp_timestamps("--lua-desync=fakedsplit:pos=1:tcp_ts_up"));
+        assert!(!needs_tcp_timestamps("--dpi-desync-fooling=badseq"));
+        assert!(!needs_tcp_timestamps("--lua-desync=multisplit:pos=1:seqovl=661"));
+    }
+
+    #[test]
+    fn parses_v1_and_v2_game_filter() {
+        let root = std::env::temp_dir().join(format!("zapret-gf-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let flag = root.join("game_filter.enabled");
+        assert_eq!(parse_game_filter(&flag).unwrap(), ("12".into(), "12".into()));
+        fs::write(&flag, "all\r\n").unwrap();
+        assert_eq!(
+            parse_game_filter(&flag).unwrap(),
+            ("1024-65535".into(), "1024-65535".into())
+        );
+        fs::write(&flag, "mode=tcp\r\ntcp=2000-3000\r\nudp=4000-5000\r\n").unwrap();
+        assert_eq!(
+            parse_game_filter(&flag).unwrap(),
+            ("2000-3000".into(), "12".into())
+        );
+        fs::write(&flag, "mode=disabled\r\ntcp=1024-65535\r\nudp=1024-65535\r\n").unwrap();
+        assert_eq!(parse_game_filter(&flag).unwrap(), ("12".into(), "12".into()));
         fs::remove_dir_all(root).unwrap();
     }
 }
